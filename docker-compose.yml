@@ -1,0 +1,12 @@
+services:
+  floor-sign-studio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: floor-sign-studio:1.0.0
+    container_name: floor-sign-studio
+    ports:
+      - "8080:80"
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
