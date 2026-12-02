@@ -27,7 +27,12 @@ export default defineConfig({
         ...devices['Desktop Chrome'],
         viewport: { width: 1440, height: 900 },
         // 容器/沙箱内以非 root 运行时禁用 Chromium 自身沙箱
-        launchOptions: { args: ['--no-sandbox', '--disable-dev-shm-usage'] },
+        launchOptions: {
+          args: ['--no-sandbox', '--disable-dev-shm-usage'],
+          // 无 root 沙箱：用包装脚本注入本地解压的系统库与中文字体；
+          // 正常环境若该脚本不存在则回退到 Playwright 自带 Chromium
+          executablePath: process.env.PW_CHROME_WRAPPER || undefined,
+        },
       },
     },
   ],

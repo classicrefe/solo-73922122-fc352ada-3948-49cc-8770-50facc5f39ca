@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   CANVAS_HEIGHT,
   CANVAS_WIDTH,
@@ -10,6 +10,7 @@ import {
   resolveLayer,
 } from '../core/model';
 import { layerLocalBounds, textBounds } from '../core/svg';
+import { DragController, type DragSession } from '../core/dragController';
 
 export type ViewMode = 'master' | 'sign';
 
@@ -24,20 +25,15 @@ export interface StageProps {
   onSwitchMode: (mode: ViewMode) => void;
 }
 
-interface DragState {
-  id: string;
-  pointerId: number;
-  startCanvasX: number;
-  startCanvasY: number;
-  originX: number;
-  originY: number;
-}
-
 export function Stage(props: StageProps) {
   const { doc, mode, sign, selectedLayerId, onSelectLayer, onPatchMaster, onPatchSign, onSwitchMode } = props;
   const wrapRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
-  const dragRef = useRef<DragState | null>(null);
+  // 拖动状态机：保证只有起拖的指针能移动/结束，且编辑目标在起拖时固化
+  const dragRef = useRef<DragController | null>(null);
+  if (!dragRef.current) dragRef.current = new DragController();
+  const drag = dragRef.current;
+  const captureElRef = useRef<SVGGElement | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [box, setBox] = useState({ w: 0, h: 0 });
 
@@ -72,50 +68,74 @@ export function Stage(props: StageProps) {
     };
   };
 
+  /** 释放指针捕获并收尾一次拖动（已提交的位置补丁保留，不回滚） */
+  const finishDrag = useCallback((session: DragSession | null) => {
+    const el = captureElRef.current;
+    if (el && session) {
+      try {
+        if (el.hasPointerCapture(session.pointerId)) el.releasePointerCapture(session.pointerId);
+      } catch {
+        /* 元素已卸载或捕获本就不存在：忽略 */
+      }
+    }
+    captureElRef.current = null;
+    setDraggingId(null);
+  }, []);
+
   const beginDrag = (e: React.PointerEvent<SVGGElement>, layer: MasterLayer, effective: MasterLayer) => {
+    // 只接受主键（鼠标左键；触摸/笔接触时 button 本就为 0）
     if (e.button !== 0) return;
+    // 已有拖动在进行：第二触点 / 另一次按下不能抢走当前拖动
+    if (drag.active) return;
     e.stopPropagation();
     onSelectLayer(layer.id);
     const pt = toCanvas(e.clientX, e.clientY);
-    dragRef.current = {
-      id: layer.id,
+    const started = drag.begin({
+      layerId: layer.id,
       pointerId: e.pointerId,
+      // 起拖瞬间固化编辑目标：之后切牌/切母版都不改变本次落点
+      mode,
+      signId: mode === 'sign' && sign ? sign.id : null,
       startCanvasX: pt.x,
       startCanvasY: pt.y,
       originX: effective.x,
       originY: effective.y,
-    };
+    });
+    if (!started) return;
+    captureElRef.current = e.currentTarget;
     setDraggingId(layer.id);
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
-      /* 某些环境下 capture 可能失败，不影响拖动 */
+      /* 某些环境下 capture 可能失败；window 兜底监听仍保证可收尾 */
     }
   };
 
   const moveDrag = (e: React.PointerEvent<SVGGElement>) => {
-    const d = dragRef.current;
-    if (!d) return;
     const pt = toCanvas(e.clientX, e.clientY);
-    const nx = Math.round(d.originX + (pt.x - d.startCanvasX));
-    const ny = Math.round(d.originY + (pt.y - d.startCanvasY));
-    if (mode === 'master') {
-      onPatchMaster(d.id, { x: nx, y: ny });
-    } else if (sign) {
-      onPatchSign(sign.id, d.id, { x: nx, y: ny });
+    // 非起拖指针（第二根手指等）返回 null：直接忽略，不写任何补丁
+    const next = drag.move(e.pointerId, pt.x, pt.y);
+    if (!next) return;
+    // 目标已在起拖时固化：即使中途切了牌，这里也只改原来的牌/母版
+    if (next.mode === 'master') {
+      onPatchMaster(next.layerId, { x: next.x, y: next.y });
+    } else if (next.signId) {
+      onPatchSign(next.signId, next.layerId, { x: next.x, y: next.y });
     }
   };
 
   const endDrag = (e: React.PointerEvent<SVGGElement>) => {
-    if (!dragRef.current) return;
-    try {
-      e.currentTarget.releasePointerCapture(dragRef.current.pointerId);
-    } catch {
-      /* ignore */
-    }
-    dragRef.current = null;
-    setDraggingId(null);
+    // 只有起拖指针松手才结束；其他指针抬起不影响进行中的拖动
+    const session = drag.end(e.pointerId);
+    if (!session) return;
+    finishDrag(session);
   };
+
+  /** 系统取消手势 / 丢失指针捕获：无条件结束，保留已显示位置 */
+  const cancelDrag = useCallback(() => {
+    const session = drag.abort();
+    if (session) finishDrag(session);
+  }, [finishDrag]);
 
   // 键盘方向键微调选中图层（1px，Shift+方向 10px）
   useEffect(() => {
@@ -145,6 +165,41 @@ export function Stage(props: StageProps) {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [doc, mode, sign, selectedLayerId, onPatchMaster, onPatchSign]);
+
+  // 切牌 / 切换母版 / 正在拖的图层被删除：立即结束拖动。
+  // 已提交的位置补丁保留（画布停在中断前显示的位置），结束后不再写任何改动；
+  // 图层被删时其覆盖也已由模型层清掉，不会再冒出该牌的单牌改动。
+  const dragMode = mode;
+  const dragSignId = sign?.id ?? null;
+  useLayoutEffect(() => {
+    const session = drag.current();
+    if (!session) return;
+    const layerStillExists = doc.layers.some((l) => l.id === session.layerId);
+    const targetChanged =
+      session.mode !== dragMode ||
+      (session.mode === 'sign' && session.signId !== dragSignId);
+    if (!layerStillExists || targetChanged) {
+      cancelDrag();
+    }
+  }, [doc.layers, dragMode, dragSignId, cancelDrag]);
+
+  // window 兜底：指针捕获失败或元素被卸载时，系统级取消/抬起仍能收尾，
+  // 防止拖动状态卡死。只处理起拖指针，其余指针事件忽略。
+  useEffect(() => {
+    const onWinPointerUp = (e: PointerEvent) => {
+      const session = drag.end(e.pointerId);
+      if (session) finishDrag(session);
+    };
+    const onWinPointerCancel = (e: PointerEvent) => {
+      if (drag.current()?.pointerId === e.pointerId) cancelDrag();
+    };
+    window.addEventListener('pointerup', onWinPointerUp);
+    window.addEventListener('pointercancel', onWinPointerCancel);
+    return () => {
+      window.removeEventListener('pointerup', onWinPointerUp);
+      window.removeEventListener('pointercancel', onWinPointerCancel);
+    };
+  }, [finishDrag, cancelDrag]);
 
   const selectedMaster = doc.layers.find((l) => l.id === selectedLayerId) ?? null;
   const selectedEffective =
@@ -217,6 +272,8 @@ export function Stage(props: StageProps) {
                   onPointerDown={(e) => beginDrag(e, master, eff)}
                   onPointerMove={moveDrag}
                   onPointerUp={endDrag}
+                  onPointerCancel={cancelDrag}
+                  onLostPointerCapture={cancelDrag}
                   onSelect={() => onSelectLayer(master.id)}
                 />
               );
@@ -277,6 +334,8 @@ interface LayerNodeProps {
   onPointerDown: (e: React.PointerEvent<SVGGElement>) => void;
   onPointerMove: (e: React.PointerEvent<SVGGElement>) => void;
   onPointerUp: (e: React.PointerEvent<SVGGElement>) => void;
+  onPointerCancel: (e: React.PointerEvent<SVGGElement>) => void;
+  onLostPointerCapture: (e: React.PointerEvent<SVGGElement>) => void;
   onSelect: () => void;
 }
 
@@ -291,6 +350,8 @@ function LayerNode({
   onPointerDown,
   onPointerMove,
   onPointerUp,
+  onPointerCancel,
+  onLostPointerCapture,
   onSelect,
 }: LayerNodeProps) {
   if (!layer.visible) return null;
@@ -303,6 +364,8 @@ function LayerNode({
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
+      onPointerCancel={onPointerCancel}
+      onLostPointerCapture={onLostPointerCapture}
       onClick={(e) => {
         e.stopPropagation();
         onSelect();
